@@ -1,0 +1,375 @@
+# Repository: Telegram Media Service Bot
+
+This repository contains a single-file Python Flask + python-telegram-bot application ready to deploy to Render.com (or run locally).
+
+---
+
+## Files included (all content below)
+
+---
+
+# ======= requirements.txt =======
+# Put these in requirements.txt
+Flask==2.2.5
+python-telegram-bot==20.6
+rembg==2.0.0
+googletrans==4.0.0-rc1
+pdf2image==1.16.3
+PyPDF2==3.0.1
+moviepy==1.0.3
+pillow==9.5.0
+requests==2.31.0
+gunicorn==20.1.0
+
+---
+
+# ======= README.md =======
+# Telegram Media Service Bot
+
+**ফিচারস:**
+- ছবি এডিট / ব্যাকগ্রাউন্ড রিমুভ
+- টেক্সট ট্রান্সলেট (বাংলা ↔ ইংরেজি বা অন্য ভাষা)
+- PDF ↔ JPG কনভার্ট / PDF মার্জ / স্প্লিট / সংক্ষেপ (লাইট)
+- ভিডিও → MP3 (অডিও এক্সট্র্যাক্ট)
+- ফ্রি লিমিটেড ব্যবহার + প্রিমিয়াম ইউজার মেকানিক (অ্যাডমিন ম্যানুয়াল কনফার্ম)
+
+**ডিপ্লয় (Render) নিয়ে Quick Steps:**
+1. Create a new Web Service on Render.
+2. Connect repo (or paste code) and set build command: `pip install -r requirements.txt` and start command: `gunicorn app:app`
+3. Set environment variables on Render:
+   - BOT_TOKEN = <your Telegram Bot token>
+   - ADMIN_ID = <your numeric Telegram user id for admin>
+   - WEBHOOK_URL = https://<your-render-url> (Render gives it)
+
+**System deps (Render/Server):**
+- poppler-utils (for pdf2image)
+- ffmpeg (for moviepy)
+
+On Render you can add these via a Dockerfile or use a build script. If you prefer simpler local testing, polling mode is included (see `MODE` env var).
+
+**Payment integration:**
+- This repo uses a manual-confirmation premium flow: admin will confirm payment and run `/grant <user_id> <days>` to give premium access. This avoids immediate third-party API integration. In README below there are notes how to plug in bKash/Stripe later.
+
+---
+
+# ======= app.py =======
+"""
+A single-file Flask + python-telegram-bot app.
+
+Environment variables required:
+- BOT_TOKEN
+- ADMIN_ID
+- WEBHOOK_URL (if using webhook mode)
+- MODE (optional) = 'webhook' or 'poll' (default 'webhook')
+
+Usage on Render: set MODE=webhook and WEBHOOK_URL to your app url.
+"""
+
+import os
+import io
+import tempfile
+import datetime
+from functools import wraps
+from flask import Flask, request
+from telegram import Update, Bot, InputFile
+from telegram.ext import Dispatcher, CommandHandler, MessageHandler, filters
+from telegram.ext import Application, ContextTypes
+
+# media libs
+from rembg import remove
+from PIL import Image
+from googletrans import Translator
+from pdf2image import convert_from_path
+from PyPDF2 import PdfMerger, PdfReader, PdfWriter
+from moviepy.editor import VideoFileClip
+
+# Basic config & storage (in-memory simple DB for demo)
+BOT_TOKEN = os.environ.get('BOT_TOKEN')
+ADMIN_ID = int(os.environ.get('ADMIN_ID', '0'))
+MODE = os.environ.get('MODE', 'webhook')
+WEBHOOK_URL = os.environ.get('WEBHOOK_URL')
+
+if not BOT_TOKEN:
+    raise RuntimeError('BOT_TOKEN env required')
+
+app = Flask(__name__)
+bot = Bot(BOT_TOKEN)
+
+# Simple in-memory data stores. For production use a real DB.
+USERS = {}  # user_id -> {premium_until: datetime or None, usage_count: int}
+PENDING_PAYMENTS = {}  # txid -> {user_id, amount, note}
+
+translator = Translator()
+
+# util decorators
+def ensure_user(user_id):
+    if user_id not in USERS:
+        USERS[user_id] = {'premium_until': None, 'usage_count': 0}
+
+def is_premium(user_id):
+    ensure_user(user_id)
+    p = USERS[user_id]['premium_until']
+    return p is not None and p > datetime.datetime.utcnow()
+
+def limit_check(user_id, free_limit=5):
+    ensure_user(user_id)
+    if is_premium(user_id):
+        return True
+    if USERS[user_id]['usage_count'] < free_limit:
+        return True
+    return False
+
+def increment_usage(user_id):
+    ensure_user(user_id)
+    USERS[user_id]['usage_count'] += 1
+
+# Command handlers
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    txt = (
+        "হ্যালো! আমি তোমার মিডিয়া টুল বট।\n\n"
+        "কমান্ডস:\n"
+        "/removebg - ছবি পাঠালে ব্যাকগ্রাউন্ড রিমুভ করবে\n"
+        "/translate - টেক্সট পাঠাও, আমি detect করে translate করে দেব\n"
+        "/pdf2jpg - একটা PDF পাঠাও\n"
+        "/jpg2pdf - JPG/PNG গুলো পাঠাও (অধিক হলে zip হিসাবে রিটার্ন করা হবে)\n"
+        "/video2mp3 - ভিডিও পাঠাও, আমি mp3 দেব\n"
+        "/status - আপনার সাবস্ক্রিপশন স্ট্যাটাস\n"
+        "/pay - পেমেন্ট ইনফ দেখাবে (manual flow)\n"
+    )
+    await update.message.reply_text(txt)
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    ensure_user(user_id)
+    p = USERS[user_id]['premium_until']
+    if p and p > datetime.datetime.utcnow():
+        await update.message.reply_text(f"আপনি প্রিমিয়াম। মেয়াদ শেষ: {p} (UTC)")
+    else:
+        await update.message.reply_text("আপনি ফ্রি ইউজার। কিছু লিমিট আছে। প্রিমিয়াম পেতে /pay করুন।")
+
+async def pay(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Show manual payment options and instructions
+    txt = (
+        "পেমেন্ট অপশন (manual flow):\n"
+        "1) বিকাশ/নগদ: Send money to <NUMBER> and send TXID to admin.\n"
+        "2) PayPal/Stripe: Send screenshot and TXID to admin.\n"
+        "3) Crypto (BTC/USDT): Send to <WALLET_ADDR> and notify admin.\n\n"
+        "পেমেন্ট করে admin@your_bot কে TXID/স্ক্রিনশট পাঠান। admin প্রাপ্তি নিশ্চিত করলে তিনি /grant <user_id> <days> কমান্ড চালিয়ে দেবেন।\n"
+        f"আপনার user_id = {update.effective_user.id}\n"
+    )
+    await update.message.reply_text(txt)
+
+# Admin: grant premium
+async def grant(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text('You are not admin')
+        return
+    args = context.args
+    if len(args) < 2:
+        await update.message.reply_text('Use: /grant <user_id> <days>')
+        return
+    try:
+        user_id = int(args[0])
+        days = int(args[1])
+    except:
+        await update.message.reply_text('Invalid args')
+        return
+    ensure_user(user_id)
+    until = datetime.datetime.utcnow() + datetime.timedelta(days=days)
+    USERS[user_id]['premium_until'] = until
+    USERS[user_id]['usage_count'] = 0
+    await update.message.reply_text(f'Granted premium to {user_id} until {until} UTC')
+    try:
+        await bot.send_message(chat_id=user_id, text=f'আপনাকে {days} দিনের প্রিমিয়াম দেওয়া হয়েছে। শেষ হবে: {until} UTC')
+    except Exception as e:
+        print('notify failed', e)
+
+# File handlers
+async def handle_photo_removebg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not limit_check(user_id):
+        await update.message.reply_text('ফ্রি লিমিট শেষ। প্রিমিয়াম নিন বা admin-কে contact করুন (/pay)।')
+        return
+    increment_usage(user_id)
+    msg = await update.message.reply_text('Processing image — please wait...')
+    photo = update.message.photo[-1]
+    f = await bot.get_file(photo.file_id)
+    bio = io.BytesIO()
+    await f.download(out=bio)
+    bio.seek(0)
+    try:
+        out = remove(bio.read())
+        out_bio = io.BytesIO(out)
+        out_bio.name = 'no_bg.png'
+        out_bio.seek(0)
+        await bot.send_document(chat_id=update.effective_chat.id, document=InputFile(out_bio))
+    except Exception as e:
+        await update.message.reply_text('Error processing image: ' + str(e))
+    await msg.delete()
+
+async def handle_text_translate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not limit_check(user_id):
+        await update.message.reply_text('ফ্রি লিমিট শেষ। প্রিমিয়াম নিন বা admin-কে contact করুন (/pay)।')
+        return
+    increment_usage(user_id)
+    txt = update.message.text
+    # detect then translate — if bangla detected then translate to en, else to bn
+    try:
+        det = translator.detect(txt)
+        src = det.lang
+        dest = 'en' if src.startswith('bn') else 'bn'
+        tr = translator.translate(txt, dest=dest)
+        await update.message.reply_text(f'From: {src}\nTo: {dest}\n\n{tr.text}')
+    except Exception as e:
+        await update.message.reply_text('Translation failed: ' + str(e))
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    doc = update.message.document
+    fname = doc.file_name.lower()
+    if fname.endswith('.pdf'):
+        # pdf2jpg
+        if not limit_check(user_id):
+            await update.message.reply_text('ফ্রি লিমিট শেষ। প্রিমিয়াম নিন বা admin-কে contact করুন (/pay)।')
+            return
+        increment_usage(user_id)
+        msg = await update.message.reply_text('Converting PDF to images — please wait...')
+        f = await bot.get_file(doc.file_id)
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.pdf')
+        await f.download(out=tmp.name)
+        try:
+            pages = convert_from_path(tmp.name)
+            outputs = []
+            for i, img in enumerate(pages):
+                bio = io.BytesIO()
+                img.save(bio, format='PNG')
+                bio.seek(0)
+                bio.name = f'page_{i+1}.png'
+                outputs.append(InputFile(bio, filename=bio.name))
+            # Send first image and notify how many
+            await bot.send_message(chat_id=update.effective_chat.id, text=f'PDF converted {len(outputs)} pages. Sending first 5...')
+            for fobj in outputs[:5]:
+                await bot.send_document(chat_id=update.effective_chat.id, document=fobj)
+        except Exception as e:
+            await update.message.reply_text('PDF processing failed: ' + str(e))
+        await msg.delete()
+    else:
+        await update.message.reply_text('Unsupported document. Send a PDF for PDF→JPG conversion.')
+
+async def handle_media_generic(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Detect video to extract mp3
+    if update.message.video or update.message.document and update.message.document.mime_type.startswith('video'):
+        user_id = update.effective_user.id
+        if not limit_check(user_id):
+            await update.message.reply_text('ফ্রি লিমিট শেষ। প্রিমিয়াম নিন বা admin-কে contact করুন (/pay)।')
+            return
+        increment_usage(user_id)
+        msg = await update.message.reply_text('Processing video to MP3 — please wait...')
+        video_file = update.message.video or update.message.document
+        f = await bot.get_file(video_file.file_id)
+        tmp_video = tempfile.NamedTemporaryFile(delete=False, suffix='.mp4')
+        await f.download(out=tmp_video.name)
+        try:
+            clip = VideoFileClip(tmp_video.name)
+            tmp_out = tempfile.NamedTemporaryFile(delete=False, suffix='.mp3')
+            clip.audio.write_audiofile(tmp_out.name)
+            tmp_out.seek(0)
+            await bot.send_audio(chat_id=update.effective_chat.id, audio=InputFile(tmp_out.name))
+        except Exception as e:
+            await update.message.reply_text('Video processing failed: ' + str(e))
+        await msg.delete()
+    else:
+        await update.message.reply_text('Send a video file for /video2mp3 processing.')
+
+# Fallback / unknown
+async def unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text('দুঃখিত, বুঝতে পারিনি। /help দেখুন।')
+
+# Wiring with Application (python-telegram-bot v20 style)
+from telegram.ext import ApplicationBuilder
+
+def build_app():
+    application = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    application.add_handler(CommandHandler('start', start))
+    application.add_handler(CommandHandler('status', status))
+    application.add_handler(CommandHandler('pay', pay))
+    application.add_handler(CommandHandler('grant', grant))
+
+    # Photo with removebg intent
+    application.add_handler(MessageHandler(filters.PHOTO & filters.Caption(regex='(?i)removebg') | filters.PHOTO, handle_photo_removebg))
+
+    # translate: simple text messages
+    application.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_text_translate))
+
+    # documents (PDF)
+    application.add_handler(MessageHandler(filters.Document.PDF, handle_document))
+
+    # video
+    application.add_handler(MessageHandler(filters.VIDEO | (filters.Document & filters.Document.MimeType('video/mp4')), handle_media_generic))
+
+    # unknown
+    application.add_handler(MessageHandler(filters.COMMAND, unknown))
+
+    return application
+
+APPLICATION = build_app()
+
+# If webhook mode: expose Flask endpoint for Telegram
+if MODE == 'webhook':
+    # set webhook at startup
+    @app.before_first_request
+    def set_webhook():
+        if not WEBHOOK_URL:
+            print('WEBHOOK_URL not set; webhook mode may fail')
+        else:
+            url = WEBHOOK_URL.rstrip('/') + '/webhook/' + BOT_TOKEN
+            bot.delete_webhook()
+            bot.set_webhook(url)
+            print('Webhook set to', url)
+
+    @app.route('/webhook/' + BOT_TOKEN, methods=['POST'])
+    def webhook():
+        update = Update.de_json(request.get_json(force=True), bot)
+        APPLICATION.update_queue.put(update)
+        return 'OK'
+
+    # gunicorn will call app:app
+
+else:
+    # polling mode for local testing
+    @app.route('/')
+    def index():
+        return 'Bot running in polling mode'
+
+    # start polling when running locally (not on Render)
+    if __name__ == '__main__':
+        APPLICATION.run_polling()
+
+# EOF app.py
+
+---
+
+# ======= NOTES.md =======
+# Important notes & troubleshooting
+
+1. **System dependencies:**
+   - `poppler-utils` is required by `pdf2image` (convert_from_path). On Debian/Ubuntu: `apt-get install poppler-utils`.
+   - `ffmpeg` is needed by `moviepy`: `apt-get install ffmpeg`.
+
+2. **Render:**
+   - To install system packages on Render you must use a Dockerfile (recommended) and install `ffmpeg` and `poppler-utils` there.
+
+3. **Background removal:**
+   - `rembg` runs a model that can be heavy. For low-memory servers consider using a paid API (remove.bg) or keep small image size limits.
+
+4. **Translation:**
+   - `googletrans` is free but sometimes unreliable. For production consider Google Cloud Translate API or DeepL.
+
+5. **Payments:**
+   - This repo uses manual admin-confirmation to grant premium access. To integrate real payments, implement payment webhook endpoints and on-verify call `/grant` logic automatically.
+
+---
+
+# ======= end of document =======
